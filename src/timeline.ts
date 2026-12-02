@@ -2,6 +2,13 @@ import type { Peaks } from './peaks';
 import type { MuteRange, Clip } from './model';
 import { formatDurationMs, formatMsValue } from './format';
 
+export interface CutMarker {
+  /** 删口在当前时间轴坐标系中的起止毫秒（原声核对阶段为原声坐标）。 */
+  startMs: number;
+  endMs: number;
+  label?: string;
+}
+
 export interface TimelineOptions {
   canvas: HTMLCanvasElement;
   durationMs: number;
@@ -42,6 +49,7 @@ export class Timeline {
   private highlightClipId: string | null = null;
   private clips: Clip[] = [];
   private mutes: MuteRange[] = [];
+  private cutMarker: CutMarker | null = null;
   private peaks: Peaks;
   private resizeObserver: ResizeObserver;
 
@@ -62,10 +70,18 @@ export class Timeline {
     this.resizeObserver.observe(this.canvas);
   }
 
-  update(data: { clips?: Clip[]; mutes?: MuteRange[]; peaks?: Peaks; durationMs?: number; sampleRate?: number }): void {
+  update(data: {
+    clips?: Clip[];
+    mutes?: MuteRange[];
+    peaks?: Peaks;
+    durationMs?: number;
+    sampleRate?: number;
+    cutMarker?: CutMarker | null;
+  }): void {
     if (data.clips) this.clips = data.clips;
     if (data.mutes) this.mutes = data.mutes;
     if (data.peaks) this.peaks = data.peaks;
+    if (data.cutMarker !== undefined) this.cutMarker = data.cutMarker;
     if (data.durationMs !== undefined) this.opts.durationMs = data.durationMs;
     if (data.sampleRate !== undefined) this.opts.sampleRate = data.sampleRate;
     this.draw();
@@ -264,6 +280,33 @@ export class Timeline {
         ctx.stroke();
       }
       ctx.restore();
+    }
+
+    // 删节核对阶段选定的删口（将从原声删去的连续样点区间）
+    if (this.cutMarker) {
+      const cm = this.cutMarker;
+      const x1 = xFor(Math.max(0, cm.startMs));
+      const x2 = xFor(Math.min(duration, cm.endMs));
+      ctx.fillStyle = 'rgba(255, 122, 122, 0.22)';
+      ctx.fillRect(x1, 0, Math.max(1, x2 - x1), height);
+      ctx.strokeStyle = '#ff7a7a';
+      ctx.lineWidth = 1.5;
+      ctx.setLineDash([5, 3]);
+      ctx.beginPath();
+      ctx.moveTo(x1 + 0.5, 0);
+      ctx.lineTo(x1 + 0.5, height);
+      ctx.moveTo(x2 - 0.5, 0);
+      ctx.lineTo(x2 - 0.5, height);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      const label = cm.label ?? '删口';
+      ctx.font = '600 10px ui-monospace, monospace';
+      const tw = ctx.measureText(label).width;
+      const lx = Math.min(width - tw - 10, Math.max(4, x1 + 4));
+      ctx.fillStyle = 'rgba(30, 10, 12, 0.88)';
+      ctx.fillRect(lx - 3, height - 20, tw + 8, 16);
+      ctx.fillStyle = '#ffb3b3';
+      ctx.fillText(label, lx + 1, height - 8);
     }
 
     // 拖动中的选区

@@ -1,6 +1,7 @@
 import { computePeaks, type Peaks } from './peaks';
-import { Timeline } from './timeline';
+import { Timeline, type CutMarker } from './timeline';
 import { loadSourceFile, type LoadedSource } from './audio';
+import { parseWav } from './wav';
 import {
   EditError,
   buildExportPlan,
@@ -13,6 +14,13 @@ import {
   type MuteRange,
   type PlanSource,
 } from './model';
+import { transformDocAcrossCut, type CutTransformStats } from './cut';
+import {
+  CutVerifyAborted,
+  fileCutReader,
+  verifyCutFile,
+  type CutVerification,
+} from './cutVerify';
 import { ExportController, type ExportState } from './exportController';
 import { renderPlanToWavAsync } from './render';
 import { clear, el } from './dom';
@@ -30,6 +38,34 @@ type FlashKind = '' | 'ok' | 'warn' | 'error';
 interface FlashMessage {
   kind: FlashKind;
   text: string;
+}
+
+/** 一次删节版核对会话：从选择文件到确认 / 取消 / 被新原声作废。 */
+interface CutSession {
+  id: number;
+  file: File;
+  /** 改稿试听用 blob URL；确认切换时转作新原声的 audioUrl（不撤销）。 */
+  url: string;
+  /** 本次核对所依据的原声对象；原声被更换时会话必须作废。 */
+  sourceRef: LoadedSource;
+  status: 'checking' | 'ready' | 'failed';
+  result: CutVerification | null;
+  error: string | null;
+  /** 编辑选定的删口起点 k（样点号）。 */
+  startChoice: number;
+  abort: AbortController;
+  /** url 是否已随切换转移给新原声（转移后不得 revoke）。 */
+  urlTransferred: boolean;
+}
+
+/** 最近一次成功切换的摘要，供自动化检查 / 调试读取。 */
+interface LastCutSummary {
+  fileName: string;
+  startSample: number;
+  deletedSamples: number;
+  minStart: number;
+  maxStart: number;
+  stats: CutTransformStats;
 }
 
 function newId(): string {
@@ -59,6 +95,22 @@ export class App {
   private peakGeneration = 0;
 
   private exportCtl = new ExportController();
+
+  /* 删节版核对 / 切换状态 */
+  private cutSession: CutSession | null = null;
+  private cutSessionSeq = 0;
+  private lastCutSummary: LastCutSummary | null = null;
+  /** 自动化自测用：给流式核对的每个分块让出插入延迟，制造「核对中改稿」窗口。 */
+  static cutVerifyDelayMs: number | null = null;
+  private cutPanel!: HTMLElement;
+  private cutBody!: HTMLElement;
+  private cutFileInput!: HTMLInputElement;
+  private cutProgressEl: HTMLElement | null = null;
+  private cutStartInput: HTMLInputElement | null = null;
+  private cutStartRange: HTMLInputElement | null = null;
+  private cutChoiceReadout: HTMLElement | null = null;
+  /** 确认切换的异步提交闸门，防止双击导致重复提交。 */
+  private cutConfirmInProgress = false;
 
   private fileInput!: HTMLInputElement;
   private flashEl!: HTMLElement;
@@ -103,7 +155,7 @@ export class App {
         el('h1', { text: '口述史录音剪辑' }),
         el('p', {
           class: 'sub',
-          text: '载入原声 · 按起止毫秒选段 · 调序裁短 · 人名静音遮盖 · 导出成片 WAV',
+          text: '载入原声 · 核对并换用删节版（选定删口）· 按起止毫秒选段 · 调序裁短 · 人名静音遮盖 · 导出成片 WAV',
         }),
       ),
       el('div', { class: 'row' }, (this.badgeEl = el('span', { class: 'badge', text: '未载入录音' }))),
@@ -112,12 +164,19 @@ export class App {
     this.flashEl = el('div', { class: 'stack', style: 'margin-bottom:12px' });
     this.flashEl.setAttribute('aria-live', 'polite');
 
-    this.fileInput = el('input', { type: 'file', accept: 'audio/wav,.wav,audio/x-wav', style: 'display:none' });
+    this.fileInput = el('input', {
+      type: 'file',
+      accept: 'audio/wav,.wav,audio/x-wav',
+      style: 'display:none',
+      'data-testid': 'source-file-input',
+    });
     this.fileInput.addEventListener('change', () => {
       const file = this.fileInput.files?.[0];
       if (file) void this.handleFile(file);
       this.fileInput.value = '';
     });
+
+    this.buildCutPanel();
 
     const sourcePanel = el(
       'section',
@@ -256,7 +315,17 @@ export class App {
 
     const grid = el('div', { class: 'grid-2' }, el('div', { class: 'stack' }, clipsPanel), el('div', { class: 'stack' }, mutesPanel));
 
-    this.root.append(header, this.flashEl, sourcePanel, this.timelinePanel, grid, exportPanel, this.fileInput);
+    this.root.append(
+      header,
+      this.flashEl,
+      sourcePanel,
+      this.cutPanel,
+      this.timelinePanel,
+      grid,
+      exportPanel,
+      this.fileInput,
+      this.cutFileInput,
+    );
 
     this.timeline = new Timeline({
       canvas: this.canvas,
@@ -287,6 +356,7 @@ export class App {
   private renderAll(): void {
     this.renderFlash();
     this.renderSource();
+    this.renderCutPanel();
     this.renderTimelineState();
     this.renderClips();
     this.renderMutes();
@@ -763,7 +833,23 @@ export class App {
       peaks: this.peaks ?? computePeaksSyncEmpty(),
       clips: this.doc.clips,
       mutes: this.doc.mutes,
+      cutMarker: this.activeCutMarker(),
     });
+  }
+
+  /** 核对阶段把编辑选定的删口投影到原声时间轴；切换 / 作废后返回 null。 */
+  private activeCutMarker(): CutMarker | null {
+    const session = this.cutSession;
+    if (session?.status === 'ready' && session.result) {
+      const r = session.result;
+      const k = session.startChoice;
+      return {
+        startMs: (k / r.sampleRate) * 1000,
+        endMs: ((k + r.deletedSamples) / r.sampleRate) * 1000,
+        label: `删口 k=${formatNumber(k)}`,
+      };
+    }
+    return null;
   }
 
   private setSelection(startMs: number, endMs: number): void {
@@ -854,6 +940,8 @@ export class App {
     try {
       const loaded = await loadSourceFile(file);
       if (gen !== this.peakGeneration) return;
+      // 换到了别的原声：先前的删节核对一律作废（含其试听 URL 与进行中的任务）。
+      this.discardCutSession();
       if (this.source) URL.revokeObjectURL(this.source.audioUrl);
       this.source = loaded;
       this.peaks = null;
@@ -861,6 +949,7 @@ export class App {
       this.selection = null;
       this.preview = null;
       this.lastPublishedRevision = null;
+      this.lastCutSummary = null;
       this.exportCtl.notifyDocChanged();
       this.audio.src = loaded.audioUrl;
       this.selectionStartInput.value = '';
@@ -869,15 +958,524 @@ export class App {
       this.muteStartInput.value = '';
       this.muteEndInput.value = '';
       this.renderAll();
-      this.setFlash('', '正在计算波形…');
-      const peaks = await computePeaks(loaded.samples, 3600);
-      if (gen !== this.peakGeneration) return;
-      this.peaks = peaks;
-      this.syncTimeline();
       this.setFlash('ok', `已载入「${loaded.fileName}」：${formatDurationMs(loaded.durationMs)}，${formatNumber(loaded.sampleRate)} Hz，单声道 PCM16。`);
+      await this.computePeaksForCurrentSource(gen, {
+        readyFlash: `已载入「${loaded.fileName}」：${formatDurationMs(loaded.durationMs)}，${formatNumber(loaded.sampleRate)} Hz，单声道 PCM16。`,
+      });
     } catch (error) {
       if (gen !== this.peakGeneration) return;
       this.setFlash('error', error instanceof Error ? error.message : String(error));
+    }
+  }
+
+  /**
+   * 分块计算当前原声波形；世代号过期（又换了录音 / 切换了删节版）则丢弃结果。
+   * silent=true 时不改动顶部提示（用于删节切换后保留切换成功摘要）。
+   */
+  private async computePeaksForCurrentSource(
+    gen: number,
+    options: { silent?: boolean; readyFlash?: string } = {},
+  ): Promise<void> {
+    if (!this.source) return;
+    if (!options.silent) this.setFlash('', '正在计算波形…');
+    const peaks = await computePeaks(this.source.samples, 3600);
+    if (gen !== this.peakGeneration || !this.source) return;
+    this.peaks = peaks;
+    this.syncTimeline();
+    if (!options.silent) {
+      this.setFlash('ok', options.readyFlash ?? `波形已就绪：「${this.source.fileName}」。`);
+    }
+  }
+
+  /* ============================ 删节版核对与切换 ============================ */
+
+  private buildCutPanel(): void {
+    this.cutFileInput = el('input', {
+      type: 'file',
+      accept: 'audio/wav,.wav,audio/x-wav',
+      style: 'display:none',
+      'data-testid': 'cut-file-input',
+    });
+    this.cutFileInput.addEventListener('change', () => {
+      const file = this.cutFileInput.files?.[0];
+      if (file) void this.handleCutFile(file);
+      this.cutFileInput.value = '';
+    });
+
+    const head = el(
+      'div',
+      { class: 'panel-head' },
+      el('h2', { id: 'cut-heading', text: '删节版核对与切换' }),
+      el('span', {
+        class: 'tiny faint',
+        text: '标准 44 字节头 · 非空单声道 PCM16 · 与原声同采样率 · 分块流式核对',
+      }),
+    );
+    this.cutBody = el('div', { class: 'stack' });
+    this.cutPanel = el('section', {
+      class: 'panel cut-panel',
+      'data-testid': 'cut-panel',
+      'aria-labelledby': 'cut-heading',
+      hidden: true,
+    }, head, this.cutBody);
+
+    // 面板支持直接拖入删节版文件；监听只注册一次。
+    this.cutPanel.addEventListener('dragover', (event) => event.preventDefault());
+    this.cutPanel.addEventListener('drop', (event) => {
+      event.preventDefault();
+      const file = event.dataTransfer?.files?.[0];
+      if (file) void this.handleCutFile(file);
+    });
+  }
+
+  private renderCutPanel(): void {
+    if (!this.cutPanel) return;
+    if (!this.source) {
+      this.cutPanel.hidden = true;
+      clear(this.cutBody);
+      this.cutProgressEl = null;
+      this.cutStartInput = null;
+      this.cutStartRange = null;
+      this.cutChoiceReadout = null;
+      return;
+    }
+    this.cutPanel.hidden = false;
+    clear(this.cutBody);
+    this.cutProgressEl = null;
+    this.cutStartInput = null;
+    this.cutStartRange = null;
+    this.cutChoiceReadout = null;
+    if (!this.cutSession) {
+      this.renderCutIdle();
+      return;
+    }
+    this.renderCutSession(this.cutSession);
+  }
+
+  private renderCutIdle(): void {
+    this.cutBody.append(
+      el(
+        'p',
+        {
+          class: 'tiny muted',
+          text: '档案员删掉一段误录后得到的删节版可在此换用。系统只接受与原声同采样率、标准 44 字节头的非空单声道 PCM16 WAV；核对时按固定大小分块流式读取新文件（缓冲不随时长增长），找出「从原声删去一段连续样点后与新文件逐样点相同」的全部可行删口起点（样点号从 0 起），由你选定后确认。',
+        },
+      ),
+      el(
+        'div',
+        { class: 'row' },
+        el('button', {
+          class: 'primary',
+          text: '选择删节版 WAV…',
+          'data-testid': 'cut-select',
+          onclick: () => this.cutFileInput.click(),
+        }),
+        el('span', { class: 'tiny faint', text: '也可把删节版 WAV 拖到本面板；核对期间可分别试听原声与改稿。' }),
+      ),
+    );
+  }
+
+  private renderCutSession(session: CutSession): void {
+    this.cutBody.append(
+      el(
+        'div',
+        { class: 'row' },
+        el('span', { class: 'file-name mono', text: session.file.name }),
+        el('span', { class: 'badge', text: formatBytes(session.file.size) }),
+        session.status === 'checking' ? el('span', { class: 'badge working', text: '核对中' }) : null,
+        session.status === 'ready' ? el('span', { class: 'badge ok', text: '核对通过' }) : null,
+        session.status === 'failed' ? el('span', { class: 'badge error', text: '核对失败' }) : null,
+      ),
+    );
+
+    const status = el('div', { class: 'stack', 'data-testid': 'cut-status' });
+    if (session.status === 'checking') {
+      const progress = el('span', { class: 'tiny muted mono', text: '正在分块逐样点核对…' });
+      this.cutProgressEl = progress;
+      status.append(
+        el('div', {
+          class: 'notice',
+          text: `正在核对「${session.file.name}」：严格校验 44 字节头 / 采样率，并流式比对前缀与后缀样点。`,
+        }),
+        progress,
+      );
+    } else if (session.status === 'failed') {
+      status.append(
+        el('div', {
+          class: 'notice error',
+          'data-testid': 'cut-reason',
+          text: `核对失败：${session.error ?? '未知原因'}`,
+        }),
+      );
+    } else if (session.result) {
+      const r = session.result;
+      const count = r.maxStart - r.minStart + 1;
+      const deletedMs = (r.deletedSamples / r.sampleRate) * 1000;
+      status.append(
+        el('div', {
+          class: 'notice ok',
+          'data-testid': 'cut-range',
+          text:
+            `核对通过：删节版为 ${formatNumber(r.sampleRate)} Hz 单声道 PCM16，比原声少 ${formatNumber(r.deletedSamples)} 个样点` +
+            `（约 ${formatMsValue(deletedMs)} ms）。完整可行删口起点范围：${formatNumber(r.minStart)} ～ ${formatNumber(r.maxStart)}` +
+            `（样点号从 0 起，含两端，共 ${formatNumber(count)} 个可行起点）。请在下方选定一个起点。`,
+        }),
+      );
+    }
+    this.cutBody.append(status);
+
+    // 核对期间仍可试听原声与改稿（两个独立播放器，直接引用文件 blob，不解析样点）。
+    this.cutBody.append(
+      el(
+        'div',
+        { class: 'cut-audio-grid' },
+        el(
+          'div',
+          { class: 'cut-audio-cell' },
+          el('span', { class: 'tiny muted', text: '试听原声（当前页面原声）' }),
+          el('audio', {
+            controls: true,
+            preload: 'metadata',
+            src: session.sourceRef.audioUrl,
+            'data-testid': 'cut-audio-original',
+          }),
+        ),
+        el(
+          'div',
+          { class: 'cut-audio-cell' },
+          el('span', { class: 'tiny muted', text: '试听改稿（待换用的删节版）' }),
+          el('audio', {
+            controls: true,
+            preload: 'metadata',
+            src: session.url,
+            'data-testid': 'cut-audio-draft',
+          }),
+        ),
+      ),
+    );
+
+    if (session.status === 'ready' && session.result) {
+      const r = session.result;
+      const startInput = el('input', {
+        type: 'number',
+        step: '1',
+        min: String(r.minStart),
+        max: String(r.maxStart),
+        value: String(session.startChoice),
+        'data-testid': 'cut-start-input',
+        'aria-label': '删口起点样点号',
+      });
+      const range = el('input', {
+        type: 'range',
+        min: String(r.minStart),
+        max: String(r.maxStart),
+        step: '1',
+        value: String(session.startChoice),
+        'data-testid': 'cut-start-range',
+        'aria-label': '删口起点滑块',
+      });
+      const readout = el('span', { class: 'tiny mono muted', 'data-testid': 'cut-choice-readout' });
+      this.cutStartInput = startInput;
+      this.cutStartRange = range;
+      this.cutChoiceReadout = readout;
+      startInput.addEventListener('change', () => this.setCutChoice(Number(startInput.value)));
+      range.addEventListener('input', () => this.setCutChoice(Number(range.value)));
+
+      this.cutBody.append(
+        el(
+          'div',
+          { class: 'cut-choice' },
+          el('label', { class: 'tiny muted', text: '删口起点 k（原声样点号，从 0 起；须在可行范围内）' }, startInput),
+          el('div', { class: 'cut-range-wrap' }, range),
+          readout,
+        ),
+        el(
+          'div',
+          { class: 'row' },
+          el('button', {
+            class: 'primary',
+            text: '确认：按所选删口切换到删节版',
+            'data-testid': 'cut-confirm',
+            onclick: () => void this.confirmCutSwitch(),
+          }),
+          el('button', {
+            class: 'small',
+            text: '取消核对',
+            'data-testid': 'cut-cancel',
+            onclick: () => this.cancelCutSession(),
+          }),
+          el('span', {
+            class: 'tiny faint',
+            text: '确认时按当前最新剪稿换算：跨删口两侧接拢，删光的条目移除，选段顺序与重复取用照旧；原声与剪稿一起切换，旧下载同时撤下。',
+          }),
+        ),
+      );
+      this.updateCutChoiceReadout();
+    } else if (session.status === 'checking') {
+      this.cutBody.append(
+        el(
+          'div',
+          { class: 'row' },
+          el('button', {
+            class: 'small',
+            text: '取消核对',
+            'data-testid': 'cut-cancel',
+            onclick: () => this.cancelCutSession(),
+          }),
+        ),
+      );
+    } else {
+      this.cutBody.append(
+        el(
+          'div',
+          { class: 'row' },
+          el('button', {
+            class: 'primary',
+            text: '重新选择删节版 WAV…',
+            'data-testid': 'cut-reselect',
+            onclick: () => this.cutFileInput.click(),
+          }),
+          el('button', {
+            class: 'small',
+            text: '关闭',
+            'data-testid': 'cut-cancel',
+            onclick: () => this.cancelCutSession(),
+          }),
+        ),
+      );
+    }
+  }
+
+  private updateCutChoiceReadout(): void {
+    const session = this.cutSession;
+    if (!session?.result || !this.cutChoiceReadout) return;
+    const r = session.result;
+    const k = session.startChoice;
+    const cutEnd = k + r.deletedSamples;
+    const startMs = (k / r.sampleRate) * 1000;
+    const endMs = (cutEnd / r.sampleRate) * 1000;
+    this.cutChoiceReadout.textContent =
+      `将删除原声样点 [${formatNumber(k)} … ${formatNumber(cutEnd)})（共 ${formatNumber(r.deletedSamples)} 样点）` +
+      ` ≈ ${formatMsValue(startMs)} → ${formatMsValue(endMs)} ms；接拢后新稿 ${formatNumber(r.draftLength)} 样点`;
+    this.timeline?.update({ cutMarker: this.activeCutMarker() });
+  }
+
+  private setCutChoice(raw: number): void {
+    const session = this.cutSession;
+    if (!session?.result) return;
+    const r = session.result;
+    if (!Number.isFinite(raw) || !Number.isInteger(raw) || raw < r.minStart || raw > r.maxStart) {
+      this.setFlash('error', `删口起点必须是 ${formatNumber(r.minStart)}～${formatNumber(r.maxStart)} 之间的整数样点。`);
+      if (this.cutStartInput) this.cutStartInput.value = String(session.startChoice);
+      if (this.cutStartRange) this.cutStartRange.value = String(session.startChoice);
+      return;
+    }
+    session.startChoice = raw;
+    if (this.cutStartInput) this.cutStartInput.value = String(raw);
+    if (this.cutStartRange) this.cutStartRange.value = String(raw);
+    this.updateCutChoiceReadout();
+  }
+
+  /** 作废当前核对会话：中止流式任务并撤销改稿试听 URL（已转移的除外）。 */
+  private discardCutSession(): void {
+    const session = this.cutSession;
+    if (session) {
+      session.abort.abort();
+      if (!session.urlTransferred) URL.revokeObjectURL(session.url);
+    }
+    this.cutSession = null;
+    this.cutProgressEl = null;
+    this.cutStartInput = null;
+    this.cutStartRange = null;
+    this.cutChoiceReadout = null;
+    this.timeline?.update({ cutMarker: null });
+  }
+
+  private cancelCutSession(): void {
+    this.discardCutSession();
+    this.renderCutPanel();
+    this.setFlash('', '已取消删节版核对，当前原声、剪稿与下载均未改动。');
+  }
+
+  private async cutYield(): Promise<void> {
+    const delay = App.cutVerifyDelayMs ?? 0;
+    if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
+    else await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+
+  private async handleCutFile(file: File): Promise<void> {
+    if (!this.source) {
+      this.setFlash('error', '请先载入原声，再选择删节版进行核对。');
+      return;
+    }
+    // 选择新的删节版：上一次核对（无论核对中还是已有结果）立即作废。
+    this.discardCutSession();
+
+    const session: CutSession = {
+      id: ++this.cutSessionSeq,
+      file,
+      url: URL.createObjectURL(file),
+      sourceRef: this.source,
+      status: 'checking',
+      result: null,
+      error: null,
+      startChoice: 0,
+      abort: new AbortController(),
+      urlTransferred: false,
+    };
+    this.cutSession = session;
+    this.renderCutPanel();
+
+    try {
+      const result = await verifyCutFile(fileCutReader(file), {
+        originalSamples: this.source.samples,
+        sampleRate: this.source.sampleRate,
+        signal: session.abort.signal,
+        yieldToHost: () => this.cutYield(),
+        onProgress: (phase, done, total) => {
+          if (this.cutSession !== session || !this.cutProgressEl) return;
+          const direction = phase === 'prefix' ? '正向' : '反向';
+          this.cutProgressEl.textContent = `正在${direction}比对样点：${formatNumber(done)} / ${formatNumber(total)} …`;
+        },
+      });
+      // 结果返回时会话已被替换 / 原声已更换 / 已取消：一律丢弃。
+      if (this.cutSession !== session || session.abort.signal.aborted) return;
+      session.result = result;
+      session.status = 'ready';
+      session.startChoice = result.minStart;
+      this.renderCutPanel();
+      this.setFlash(
+        'ok',
+        `删节版核对通过：可行删口起点 ${formatNumber(result.minStart)}～${formatNumber(result.maxStart)}（样点），请在面板中选定后确认切换。`,
+      );
+    } catch (error) {
+      if (this.cutSession !== session) return;
+      if (error instanceof CutVerifyAborted || session.abort.signal.aborted) return;
+      session.status = 'failed';
+      session.error = error instanceof Error ? error.message : String(error);
+      this.renderCutPanel();
+      this.setFlash('error', `删节版核对失败：${session.error}`);
+      // 核对失败不触碰原声、剪稿与已有下载。
+    }
+  }
+
+  /**
+   * 确认切换：先完整解析改稿并按「最新剪稿」完成换算，
+   * 全部成功后才替换原声 / 剪稿 / 下载入口；任何失败都保留现状。
+   */
+  private async confirmCutSwitch(): Promise<void> {
+    if (this.cutConfirmInProgress) return;
+    const session = this.cutSession;
+    if (!session || session.status !== 'ready' || !session.result) {
+      this.setFlash('error', '请先完成删节版核对，并选择一个可行的删口起点。');
+      return;
+    }
+    if (this.source !== session.sourceRef) {
+      this.discardCutSession();
+      this.renderCutPanel();
+      this.setFlash('error', '原声已经更换为别的录音，先前的删节核对已作废，请重新选择删节版。');
+      return;
+    }
+    const range = session.result;
+    const k = session.startChoice;
+    if (!Number.isInteger(k) || k < range.minStart || k > range.maxStart) {
+      this.setFlash('error', `所选删口起点 ${formatNumber(k)} 不在可行范围 ${formatNumber(range.minStart)}～${formatNumber(range.maxStart)} 内。`);
+      this.renderCutPanel();
+      return;
+    }
+
+    const oldSource = this.source;
+    const oldAudioUrl = oldSource.audioUrl;
+    this.cutConfirmInProgress = true;
+    this.setFlash('', '正在按所选删口切换到删节版…');
+    try {
+      // 切换时才把改稿完整读入内存成为新原声（核对阶段是分块流式读取的）。
+      const buffer = await session.file.arrayBuffer();
+      // 读取期间若换了别的原声 / 取消 / 改选，会话已作废：放弃本次提交。
+      if (this.cutSession !== session || this.source !== session.sourceRef) return;
+      const parsed = parseWav(buffer);
+      if (parsed.sampleRate !== range.sampleRate || parsed.samples.length !== range.draftLength) {
+        throw new Error('删节版文件内容与核对结果不一致，请重新选择并核对。');
+      }
+
+      // 按确认时刻的最新剪稿换算（this.doc 始终是当前稿）。
+      const transformed = transformDocAcrossCut(
+        this.doc,
+        planSourceOf(oldSource),
+        { startSample: k, deletedSamples: range.deletedSamples },
+      );
+
+      const newSource: LoadedSource = {
+        fileName: session.file.name,
+        fileSize: session.file.size,
+        sampleRate: parsed.sampleRate,
+        samples: parsed.samples,
+        durationMs: parsed.durationMs,
+        audioUrl: session.url, // 试听 URL 直接转作新原声播放器地址
+      };
+
+      // —— 以下为提交点：此前任何一步失败都不会走到这里 ——
+      session.urlTransferred = true;
+      this.cutSession = null;
+      this.cutProgressEl = null;
+      this.cutStartInput = null;
+      this.cutStartRange = null;
+      this.cutChoiceReadout = null;
+      this.lastCutSummary = {
+        fileName: session.file.name,
+        startSample: k,
+        deletedSamples: range.deletedSamples,
+        minStart: range.minStart,
+        maxStart: range.maxStart,
+        stats: transformed.stats,
+      };
+
+      this.audio.pause();
+      this.source = newSource;
+      this.audio.src = session.url;
+      URL.revokeObjectURL(oldAudioUrl);
+
+      this.peaks = null;
+      this.selection = null;
+      this.preview = null;
+      this.selectionStartInput.value = '';
+      this.selectionEndInput.value = '';
+      this.mutePersonInput.value = '';
+      this.muteStartInput.value = '';
+      this.muteEndInput.value = '';
+      this.doc = transformed.doc;
+
+      // 原声与剪稿一起切换：撤下旧下载入口、作废旧生成任务、版本 +1。
+      this.exportCtl.notifyDocChanged();
+
+      this.peakGeneration += 1;
+      const gen = this.peakGeneration;
+      this.renderAll();
+
+      const s = transformed.stats;
+      const detail: string[] = [`选段 ${s.clipsBefore} → ${s.clipsAfter} 段`];
+      if (s.clipsRemoved > 0) detail.push(`移除整条删光选段 ${s.clipsRemoved} 段`);
+      if (s.clipsJoined > 0) detail.push(`跨删口接拢 ${s.clipsJoined} 段`);
+      if (s.mutesBefore > 0 || s.mutesRemoved > 0 || s.mutesJoined > 0) {
+        detail.push(`静音 ${s.mutesBefore} → ${s.mutesAfter} 处`);
+        if (s.mutesRemoved > 0) detail.push(`移除删光静音 ${s.mutesRemoved} 处`);
+        if (s.mutesJoined > 0) detail.push(`跨删口接拢 ${s.mutesJoined} 处`);
+      }
+      this.setFlash(
+        'ok',
+        `已切换到删节版「${session.file.name}」：删口起点 k=${formatNumber(k)}，删除 ${formatNumber(range.deletedSamples)} 样点` +
+          `（可行范围 ${formatNumber(range.minStart)}～${formatNumber(range.maxStart)}）。${detail.join('；')}。旧下载入口已撤下，请按新剪稿重新生成。`,
+      );
+      await this.computePeaksForCurrentSource(gen, { silent: true });
+    } catch (error) {
+      // 切换失败：保留当时的原声、剪稿、下载与核对面板（含已选起点）。
+      this.setFlash(
+        'error',
+        `切换失败：${error instanceof Error ? error.message : String(error)}。当前原声、剪稿和已生成下载均保留，可修正后重试。`,
+      );
+      this.renderCutPanel();
+    } finally {
+      this.cutConfirmInProgress = false;
     }
   }
 
@@ -1045,8 +1643,36 @@ export class App {
   }
 
   /** 供调试与自动化检查读取当前剪稿（只读快照）。 */
-  getSnapshot(): { doc: EditDoc; source: LoadedSource | null; exportState: ExportState } {
-    return { doc: structuredClone(this.doc), source: this.source, exportState: this.exportCtl.getState() };
+  getSnapshot(): {
+    doc: EditDoc;
+    source: LoadedSource | null;
+    exportState: ExportState;
+    cut: {
+      id: number;
+      status: CutSession['status'];
+      fileName: string;
+      startChoice: number;
+      result: CutVerification | null;
+      error: string | null;
+    } | null;
+    lastCut: LastCutSummary | null;
+  } {
+    return {
+      doc: structuredClone(this.doc),
+      source: this.source,
+      exportState: this.exportCtl.getState(),
+      cut: this.cutSession
+        ? {
+            id: this.cutSession.id,
+            status: this.cutSession.status,
+            fileName: this.cutSession.file.name,
+            startChoice: this.cutSession.startChoice,
+            result: this.cutSession.result ? { ...this.cutSession.result } : null,
+            error: this.cutSession.error,
+          }
+        : null,
+      lastCut: this.lastCutSummary ? { ...this.lastCutSummary, stats: { ...this.lastCutSummary.stats } } : null,
+    };
   }
 }
 
